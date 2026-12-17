@@ -18,7 +18,8 @@ import bisect
 import functools
 import importlib
 import inspect
-from dataclasses import dataclass
+import math
+from dataclasses import dataclass, replace
 from typing import Any
 
 import torch
@@ -49,7 +50,11 @@ from vllm.model_executor.layers.mamba.checkpoint import (
     MambaPrefillCheckpointExporter,
     MambaPrefillCheckpointMetadata,
 )
-from vllm.model_executor.layers.mamba.mamba_utils import is_conv_state_dim_first
+from vllm.model_executor.layers.mamba.mamba_utils import (
+    ConvComponentSpec,
+    create_conv_temporal_state_spec,
+    is_conv_state_dim_first,
+)
 from vllm.model_executor.layers.mamba.ops.causal_conv1d import (
     causal_conv1d_fn,
     causal_conv1d_update,
@@ -84,6 +89,7 @@ from vllm.utils.torch_utils import (
 from vllm.v1.attention.backends.gdn_attn import GDNAttentionMetadata
 from vllm.v1.attention.backends.registry import MambaAttentionBackendEnum
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+from vllm.v1.kv_cache_interface import ComponentSpec, MambaSpec
 
 from .gdp_replay import (
     FLUSH_MIN,
@@ -240,6 +246,60 @@ def gdp_replay_state_shape(
         (heads, 2, ring, num_householder, head_v_dim),
         (heads, 2, ring),
     )
+
+
+def gdp_replay_state_spec(spec: MambaSpec, conv_parts: dict[str, int]) -> MambaSpec:
+    """`spec`, the replay page, with its states named as components for
+    heterogeneous-TP transfer: the conv ring by the channels of each of
+    `conv_parts`, the others by head (the page stores `gdp_replay_state_shape`
+    back to back)."""
+    if spec.tp_replicated:
+        return spec
+    conv, *by_head = spec.shapes
+    conv_spec = ConvComponentSpec(
+        block_size=spec.block_size,
+        parts=tuple(conv_parts.items()),
+        state_len=conv[0],
+        element_bytes=spec.dtypes[0].itemsize,
+        dim_first=False,
+    )
+    head_specs = tuple(
+        (
+            name,
+            ComponentSpec(
+                block_size=spec.block_size,
+                num_heads=shape[0],
+                state_content_bytes=math.prod(shape[1:]) * dtype.itemsize,
+            ),
+        )
+        for name, shape, dtype in zip(
+            ("checkpoint", "k_ring", "u_ring", "g_ring"),
+            by_head,
+            spec.dtypes[1:],
+            strict=True,
+        )
+    )
+    return replace(spec, component_specs=(("conv", conv_spec), *head_specs))
+
+
+def gdp_conv_parts(
+    tp_world_size: int,
+    num_k_heads: int,
+    num_v_heads: int,
+    head_k_dim: int,
+    head_v_dim: int,
+    num_householder: int,
+) -> dict[str, int]:
+    """This rank's channels of each part of the conv state, in memory order:
+    `num_householder` values, `num_householder` keys, then the query. Each part
+    is sharded across TP by heads."""
+    value = divide(num_v_heads, tp_world_size) * head_v_dim
+    key = divide(num_k_heads, tp_world_size) * head_k_dim
+    return {
+        **{f"v{i}": value for i in range(num_householder)},
+        **{f"k{i}": key for i in range(num_householder)},
+        "q": key,
+    }
 
 
 # FlashInfer's GDP kernels: the module, the function the mixer calls, and the
@@ -725,6 +785,20 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             self.cache_config.mamba_cache_dtype,
             self.cache_config.mamba_ssm_cache_dtype,
         )
+
+    def get_kv_cache_spec(self, vllm_config):
+        spec = super().get_kv_cache_spec(vllm_config)
+        conv_parts = gdp_conv_parts(
+            get_tensor_model_parallel_world_size(),
+            self.config.gdp_num_groups,
+            self.config.gdp_num_heads,
+            self.key_head_dim,
+            self.head_dim,
+            self.num_householder,
+        )
+        if len(spec.shapes) == 2:
+            return create_conv_temporal_state_spec(spec, conv_parts)
+        return gdp_replay_state_spec(spec, conv_parts)
 
     def get_state_shape(self) -> tuple[tuple[int, ...], ...]:
         # The helper shards internally, so feed it the unsharded counts.

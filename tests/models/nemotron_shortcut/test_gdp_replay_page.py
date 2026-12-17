@@ -10,7 +10,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
-from vllm.config import VllmConfig
+from vllm.config import KVTransferConfig, VllmConfig
 from vllm.config.mamba import MambaBackendEnum
 from vllm.model_executor.layers.mamba.abstract import get_mamba_num_speculative_blocks
 from vllm.models.nemotron_shortcut.nvidia import gdp_replay as gdp_replay_module
@@ -88,7 +88,7 @@ def _vllm_config(
     num_spec=3,
     prefix_caching=False,
     key_dim=KEY_DIM,
-    kv_transfer=False,
+    kv_transfer: str | None = None,
     dtype=torch.bfloat16,
     conv_cache_dtype="auto",
     ubatching=False,
@@ -126,7 +126,9 @@ def _vllm_config(
         ),
         num_speculative_tokens=num_spec,
         kv_transfer_config=(
-            SimpleNamespace(is_kv_transfer_instance=True) if kv_transfer else None
+            KVTransferConfig(kv_connector=kv_transfer, kv_role="kv_both")
+            if kv_transfer
+            else None
         ),
         mamba_config=SimpleNamespace(
             enable_stochastic_rounding=stochastic_rounding,
@@ -149,6 +151,38 @@ def test_validator_accepts_a_supported_config(sm100, prefix_caching):
     validate_gdp_replay(_vllm_config(prefix_caching=prefix_caching))
 
 
+def _multi_connector(*names: str) -> KVTransferConfig:
+    return KVTransferConfig(
+        kv_connector="MultiConnector",
+        kv_role="kv_both",
+        kv_connector_extra_config={
+            "connectors": [{"kv_connector": n, "kv_role": "kv_both"} for n in names]
+        },
+    )
+
+
+@pytest.mark.parametrize(
+    "names,match",
+    [
+        (("NixlConnector", "OffloadingConnector"), None),
+        (("NixlConnector", "LMCacheConnectorV1"), "connectors, not"),
+    ],
+)
+def test_validator_checks_every_connector_of_a_multi_connector(sm100, names, match):
+    config = _vllm_config(prefix_caching=True)
+    config.kv_transfer_config = _multi_connector(*names)
+    if match is None:
+        validate_gdp_replay(config)
+    else:
+        with pytest.raises(ValueError, match=match):
+            validate_gdp_replay(config)
+
+
+@pytest.mark.parametrize("connector", ["NixlConnector", "OffloadingConnector"])
+def test_validator_accepts_nixl_and_offload_connectors(sm100, connector):
+    validate_gdp_replay(_vllm_config(kv_transfer=connector, prefix_caching=True))
+
+
 @pytest.mark.parametrize(
     "overrides,match",
     [
@@ -160,7 +194,11 @@ def test_validator_accepts_a_supported_config(sm100, prefix_caching):
         ({"conv_cache_dtype": "float32"}, "bfloat16 model and conv cache"),
         ({"ubatching": True}, "microbatching"),
         ({"adaptive_verification": True}, "adaptive verification"),
-        ({"kv_transfer": True}, "does not support KV connectors"),
+        ({"kv_transfer": "LMCacheConnectorV1"}, "connectors, not"),
+        (
+            {"kv_transfer": "OffloadingConnector", "prefix_caching": False},
+            "enable prefix caching",
+        ),
     ],
 )
 def test_validator_rejects_what_the_op_cannot_run(sm100, overrides, match):
