@@ -167,11 +167,11 @@ class MambaHybridModelState(DefaultModelState):
             return
         column = 0
         if self.prefix_caching:
-            column = (
-                new_req_data.num_computed_tokens - 1
-            ) // self.cache_config.mamba_block_size
+            mamba_block_size = self.cache_config.mamba_block_size
+            assert mamba_block_size is not None
+            column = (new_req_data.num_computed_tokens - 1) // mamba_block_size
         for manager in self._state_managers:
-            manager.reset_arrived(new_req_data.block_ids, column)
+            manager.reset_arrived(new_req_data.packed_block_ids, column)
 
     def initialize_kv_cache(
         self, kv_cache_config: KVCacheConfig, block_tables: BlockTables

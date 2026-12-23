@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 
+from array import array
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -350,8 +351,8 @@ def test_a_request_that_arrives_with_computed_tokens_has_its_cursors_reset(
     state._mamba_state_idx_gpu = torch.zeros(2, dtype=torch.int32)
     manager = Mock()
     state._state_managers = [manager]
-    block_ids = ([4, 5, 6],)
-    data = SimpleNamespace(num_computed_tokens=num_computed, block_ids=block_ids)
+    block_ids = (array("i", [4, 5, 6]),)
+    data = SimpleNamespace(num_computed_tokens=num_computed, packed_block_ids=block_ids)
 
     state.add_request(1, data)
     manager.reset_arrived.assert_not_called()

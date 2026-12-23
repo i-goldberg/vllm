@@ -193,13 +193,13 @@ def test_streaming_update_of_a_resident_request_is_not_an_arrival(
             mm_features=[],
             sampling_params=None,
             pooling_params=None,
-            block_ids=block_ids,
+            packed_block_ids=(array("i", block_ids),),
             num_computed_tokens=num_computed_tokens,
             lora_request=None,
         )
 
-    runner.add_requests(_make_scheduler_output([new_req("a", ([0],), 3)]))
-    runner.add_requests(_make_scheduler_output([new_req("a", ([0, 1],), 4)]))
-    runner.add_requests(_make_scheduler_output([new_req("b", ([2],), 0)]))
+    runner.add_requests(_make_scheduler_output([new_req("a", [0], 3)]))
+    runner.add_requests(_make_scheduler_output([new_req("a", [0, 1], 4)]))
+    runner.add_requests(_make_scheduler_output([new_req("b", [2], 0)]))
 
     assert arrived == ["a", "b"]
