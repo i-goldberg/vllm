@@ -820,6 +820,16 @@ class GdpReplayTrackers:
         copies it to the device with a blocking memcpy."""
         self.trackers.index_fill_(1, slots.long(), 0)
 
+    def reset_arrived(self, block_ids: Sequence[Sequence[int]], column: int) -> None:
+        """A request whose state a KV connector loaded arrives with the
+        cursors of its block's previous owner, but its first step is a replay
+        decode, not a prefill that resets them: zero them. The block table's
+        first GDP group holds the cursors. Asynchronous, so no sync."""
+        if self.base.numel() == 0:
+            return
+        block = block_ids[self.group_ids[0]][column]
+        self.reset(async_tensor_h2d([block], self.base.device, torch.int32))
+
     def plan_step(
         self,
         metadatas: Sequence[object],
@@ -1222,6 +1232,11 @@ class GdpReplayTrackers:
         return self._steps.get(id(metadata))
 
 
+_REPLAY_CONNECTORS = frozenset(
+    {"NixlConnector", "NixlPullConnector", "OffloadingConnector"}
+)
+
+
 def validate_gdp_replay(vllm_config: VllmConfig) -> None:
     """Reject configurations FlashInfer's `gdp_conv_replay` cannot run, and
     warn about the Mamba rounding options it ignores."""
@@ -1279,12 +1294,26 @@ def validate_gdp_replay(vllm_config: VllmConfig) -> None:
         raise ValueError("GDP replay does not support adaptive verification")
     kv_transfer_config = vllm_config.kv_transfer_config
     if kv_transfer_config is not None and kv_transfer_config.is_kv_transfer_instance:
-        # The cursors live outside the KV cache, so a transferred block
-        # arrives without them.
-        raise ValueError(
-            "GDP replay does not support KV connectors (P/D disaggregation, "
-            "KV cache offload) yet"
-        )
+        # What a connector stores is a published (canonical) page: a producer's
+        # page after its prefill, or a prefix-cache boundary block. A loaded
+        # request's cursors are reset (`reset_arrived`).
+        unsupported = [
+            name
+            for name in kv_transfer_config.connector_names()
+            if name not in _REPLAY_CONNECTORS
+        ]
+        if unsupported:
+            raise ValueError(
+                f"GDP replay supports the {sorted(_REPLAY_CONNECTORS)} "
+                f"connectors, not {unsupported}"
+            )
+        if kv_transfer_config.has_connector("OffloadingConnector") and (
+            not cache_config.enable_prefix_caching
+        ):
+            raise ValueError(
+                "GDP replay offloads only the prefix-cache boundary pages: "
+                "enable prefix caching"
+            )
     mamba_config = vllm_config.mamba_config
     if (
         mamba_config.enable_stochastic_rounding
