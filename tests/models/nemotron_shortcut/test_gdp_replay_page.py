@@ -76,6 +76,7 @@ def test_replay_states_are_16_byte_aligned(local_heads, num_spec, ssm_dtype):
     assert offset % 16 == 0
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="GPU state copy")
 @pytest.mark.parametrize("ssm_dtype", ["auto", "float16", "bfloat16", "float32"])
 def test_prefill_resumes_only_the_selected_checkpoints(ssm_dtype):
     """A chunk must resume from storage precision and leave adjacent pages intact."""
@@ -84,12 +85,16 @@ def test_prefill_resumes_only_the_selected_checkpoints(ssm_dtype):
         shapes=_replay_shape(2, 1, 3),
         dtypes=gdp_replay_state_dtype(torch.bfloat16, "auto", ssm_dtype),
     )
-    raw = torch.zeros(4, 1, 1, spec.page_size_bytes + 16, dtype=torch.int8)
+    raw = torch.zeros(
+        4, 1, 1, spec.page_size_bytes + 16, dtype=torch.int8, device="cuda"
+    )
     page = GdpReplayPage._make(spec.split_states(raw))
-    slots = torch.tensor([3, 1], dtype=torch.int32)
-    state = torch.linspace(-1, 1, 2 * 2 * 64 * 128).view(2, 2, 64, 128)
+    slots = torch.tensor([3, 1], dtype=torch.int32, device="cuda")
+    state = torch.linspace(-1, 1, 2 * 2 * 64 * 128, device="cuda").view(2, 2, 64, 128)
     page.store_checkpoint(slots, state)
-    initial = page.load_checkpoint(slots.flip(0), torch.tensor([True, False]))
+    initial = page.load_checkpoint(
+        slots.flip(0), torch.tensor([True, False], device="cuda")
+    )
     expected = state[1].to(page.checkpoint.dtype).float()
     assert initial.dtype == torch.float32
     assert torch.equal(initial[0], expected)

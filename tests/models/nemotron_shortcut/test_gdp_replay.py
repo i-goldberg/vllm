@@ -13,6 +13,7 @@ from types import SimpleNamespace
 import pytest
 import torch
 
+from tests.config_utils import create_test_model_config
 from vllm.config import CacheConfig, get_current_vllm_config
 from vllm.forward_context import set_forward_context
 from vllm.models.nemotron_shortcut.nvidia import gdp as gdp_module
@@ -206,6 +207,7 @@ def _mixer(
     trackers: GdpReplayTrackers | None = None,
     bind: bool = True,
     g_clamp: float | None = None,
+    cache_config: CacheConfig | None = None,
 ) -> NemotronShortcutGDPMixer:
     """A GDP layer with its state pages. Layers sharing `trackers` bind after
     the last one is built (`bind=False`, then `_bind`), as the model binds its
@@ -224,7 +226,7 @@ def _mixer(
     )
     mixer = NemotronShortcutGDPMixer(
         config,
-        cache_config=CacheConfig(use_replayssm=True),
+        cache_config=cache_config or CacheConfig(use_replayssm=True),
         prefix=prefix,
         gdp_replay_trackers=ReferenceTrackers() if trackers is None else trackers,
     )
@@ -291,6 +293,37 @@ def _spec_metadata(slots, query_lens, num_accepted, num_spec):
         spec_query_start_loc=loc,
         num_accepted_tokens=torch.tensor(num_accepted, dtype=torch.int32),
     )
+
+
+@pytest.mark.parametrize("dtype", ["auto", "float16", "float32"])
+def test_replay_prefill_uses_only_prefill_offsets(forward_context, monkeypatch, dtype):
+    cfg = get_current_vllm_config()
+    monkeypatch.setattr(cfg, "additional_config", {"gdp_prefill_state_dtype": dtype})
+    monkeypatch.setattr(cfg, "model_config", create_test_model_config())
+    warmups = []
+    monkeypatch.setattr(
+        gdp_module.GDP_PREFILL_PLANS, "register_warmup", lambda **kw: warmups.append(kw)
+    )
+    cache = CacheConfig(use_replayssm=True, mamba_ssm_cache_dtype="float16")
+    mixer = _mixer(3, "model.layers.0.mixer", cache_config=cache)
+    assert len(warmups) == int(dtype != "float16")
+    assert not mixer._single_pass and not mixer._recurrence
+    md = SimpleNamespace(
+        spec_sequence_masks=None,
+        num_decodes=1,
+        num_decode_tokens=1,
+        non_spec_query_start_loc_cpu=torch.tensor([0, 1, 7, 11]),
+        prefill_query_start_loc=torch.tensor([0, 6, 10]),
+        prefill_state_indices=torch.tensor([4, 8]),
+        prefill_has_initial_state=torch.tensor([True, False]),
+    )
+    starts, _, _, conv, cpu = mixer._prefill_inputs(md)
+    assert conv is None
+    if dtype == "float16":
+        assert torch.equal(cpu, starts)
+        assert mixer._prefill_inputs(md)[-1] is cpu
+    else:
+        assert cpu is None
 
 
 def test_the_planner_resets_the_blocks_a_step_prefills(forward_context):

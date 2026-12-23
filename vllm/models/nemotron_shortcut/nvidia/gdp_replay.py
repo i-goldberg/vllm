@@ -45,6 +45,8 @@ from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.worker.mamba_utils import PrefixCachePublish, _memcpy_u64_tiled
 
+from .gdp_state import copy_prefill_state
+
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
 
@@ -92,16 +94,25 @@ class GdpReplayPage(NamedTuple, Generic[_T]):
         self: "GdpReplayPage[torch.Tensor]",
         slots: torch.Tensor,
         has_initial_state: torch.Tensor,
+        dtype: torch.dtype = torch.float32,
     ) -> torch.Tensor:
-        """Resume prefill in FP32, starting new requests at zero."""
-        state = self.checkpoint[slots].float()
-        state.masked_fill_((~has_initial_state).view(-1, 1, 1, 1), 0)
+        """Gather a dense prefill state, starting new requests at zero."""
+        state = self.checkpoint.new_empty(
+            (slots.numel(), *self.checkpoint.shape[1:]), dtype=dtype
+        )
+        copy_prefill_state(
+            self.checkpoint,
+            state,
+            slots,
+            has_initial_state=has_initial_state,
+            pdl=False,
+        )
         return state
 
     def store_checkpoint(
         self: "GdpReplayPage[torch.Tensor]", slots: torch.Tensor, state: torch.Tensor
     ) -> None:
-        self.checkpoint[slots] = state.to(self.checkpoint.dtype)
+        copy_prefill_state(self.checkpoint, state, slots, pdl=False)
 
 
 @dataclass

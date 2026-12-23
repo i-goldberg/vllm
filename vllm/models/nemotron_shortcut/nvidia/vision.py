@@ -33,6 +33,7 @@ from vllm.model_executor.layers.layernorm import RMSNorm
 from vllm.model_executor.models.interfaces import (
     IsHybrid,
     MultiModalEmbeddings,
+    SupportsEagle3,
     SupportsLoRA,
     SupportsMultiModal,
     SupportsMultiModalPruning,
@@ -1171,6 +1172,7 @@ class NemotronShortcutForConditionalGeneration(
     SupportsPP,
     SupportsLoRA,
     IsHybrid,
+    SupportsEagle3,
     SupportsReplaySSM,
 ):
     is_non_gated_moe = True
@@ -1347,7 +1349,7 @@ class NemotronShortcutForConditionalGeneration(
         intermediate_tensors: IntermediateTensors | None = None,
         inputs_embeds: torch.Tensor | None = None,
         **kwargs: object,
-    ) -> torch.Tensor | IntermediateTensors:
+    ) -> torch.Tensor | IntermediateTensors | tuple[torch.Tensor, list[torch.Tensor]]:
         return self.language_model(
             input_ids,
             positions,

@@ -275,7 +275,10 @@ def _assert_windows_match(outs, windows, heads_slice=slice(None)) -> None:
 
 
 @pytest.mark.parametrize("g_clamp", [None, CLAMP])
-def test_replay_continues_a_real_prefill(forward_context, g_clamp):
+@pytest.mark.parametrize("prefill_dtype", ["auto", "float16", "float32"])
+def test_replay_continues_a_real_prefill(
+    forward_context, g_clamp, prefill_dtype, monkeypatch
+):
     """The regular prefill leaves the last three prompt inputs in conv rows
     0..2 and the post-prompt checkpoint; replay must continue from exactly
     that, across several flushes. With the decay clamp, both the prefill and
@@ -287,6 +290,11 @@ def test_replay_continues_a_real_prefill(forward_context, g_clamp):
     tag = "clamp" if g_clamp else "plain"
     windows = _reference(f"handoff_{tag}", HEADS, weights, prompts, steps, g_clamp)
 
+    monkeypatch.setattr(
+        get_current_vllm_config(),
+        "additional_config",
+        {"gdp_prefill_state_dtype": prefill_dtype},
+    )
     replay = _replay_mixer(HEADS, f"gdp_handoff_{tag}", weights, batch, g_clamp)
     replay._replay_prefill(
         torch.cat(prompts).clone(),
@@ -294,6 +302,9 @@ def test_replay_continues_a_real_prefill(forward_context, g_clamp):
         1 + torch.arange(batch, dtype=torch.int32, device="cuda"),
         torch.zeros(batch, dtype=torch.bool, device="cuda"),
         None,
+        query_start_loc_cpu=torch.tensor((0, *PROMPT_LENS), dtype=torch.int32).cumsum(
+            0, dtype=torch.int32
+        ),
     )
     trackers = replay.gdp_replay_trackers
     assert trackers is not None
