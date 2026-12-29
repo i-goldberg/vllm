@@ -276,7 +276,8 @@ def _assert_windows_match(outs, windows, heads_slice=slice(None)) -> None:
 
 
 @pytest.mark.parametrize("g_clamp", [None, CLAMP])
-def test_replay_continues_a_real_prefill(forward_context, g_clamp):
+@pytest.mark.parametrize("ssm_dtype", ["auto", "float16"])
+def test_replay_continues_a_real_prefill(forward_context, g_clamp, ssm_dtype):
     """The regular prefill leaves the last three prompt inputs in conv rows
     0..2 and the post-prompt checkpoint; replay must continue from exactly
     that, across several flushes. With the decay clamp, both the prefill and
@@ -289,12 +290,17 @@ def test_replay_continues_a_real_prefill(forward_context, g_clamp):
     windows = _reference(f"handoff_{tag}", HEADS, weights, prompts, steps, g_clamp)
 
     replay = _replay_mixer(HEADS, f"gdp_handoff_{tag}", weights, batch, g_clamp)
+    assert replay.cache_config is not None
+    replay.cache_config.mamba_ssm_cache_dtype = ssm_dtype
     replay._replay_prefill(
         torch.cat(prompts).clone(),
         _loc(PROMPT_LENS),
         1 + torch.arange(batch, dtype=torch.int32, device="cuda"),
         torch.zeros(batch, dtype=torch.bool, device="cuda"),
         None,
+        cu_seqlens_cpu=torch.tensor(
+            [0, *PROMPT_LENS], dtype=torch.int32, device="cpu"
+        ).cumsum(0, dtype=torch.int32),
     )
     trackers = replay.gdp_replay_trackers
     assert trackers is not None
@@ -443,6 +449,7 @@ def _mixed_metadata(batch: int, prompt: int, accepted: torch.Tensor):
             spec_tokens, spec_tokens + prompt, device="cuda"
         ),
         non_spec_query_start_loc=loc.cuda(),
+        prefill_query_start_loc_cpu=loc,
         non_spec_state_indices_tensor=torch.tensor(
             [batch + 1], dtype=torch.int32, device="cuda"
         ),
@@ -454,7 +461,8 @@ def _mixed_metadata(batch: int, prompt: int, accepted: torch.Tensor):
     return md
 
 
-def test_a_mixed_step_in_place_matches_the_gathered_one(forward_context):
+@pytest.mark.parametrize("ssm_dtype", ["auto", "float16"])
+def test_a_mixed_step_in_place_matches_the_gathered_one(forward_context, ssm_dtype):
     """A spec + prefill step with the spec requests first reads views of its
     rows, writes its outputs in place, and pads the op's batch with the
     prefill's rows. It must give the bytes of the gather / scatter path, which
@@ -479,6 +487,8 @@ def test_a_mixed_step_in_place_matches_the_gathered_one(forward_context):
     runs = []
     for in_place in (True, False):
         mixer = _replay_mixer(HEADS, f"mixed_{in_place}", weights, BATCH + 1)
+        assert mixer.cache_config is not None
+        mixer.cache_config.mamba_ssm_cache_dtype = ssm_dtype
         # 8 requests' rows: the op pads the 4 spec requests with 4 more.
         mixer.replay_capture_sizes = [8 * TOKENS]
         blocks = 1 + torch.arange(BATCH, device="cuda")

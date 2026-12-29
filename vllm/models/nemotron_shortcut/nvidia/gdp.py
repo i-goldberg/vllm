@@ -107,6 +107,11 @@ def gdp_state_dtype(
 ) -> tuple[torch.dtype, torch.dtype]:
     """The GDP kernels read and write the recurrent state in float32."""
     conv_state_dtype = get_kv_cache_torch_dtype(mamba_cache_dtype, model_dtype)
+    if mamba_ssm_cache_dtype == "float16":
+        raise ValueError(
+            "Nemotron Shortcut GDP: --mamba-ssm-cache-dtype float16 requires "
+            "--use-replayssm for decode. Use auto or float32 without ReplaySSM."
+        )
     if mamba_ssm_cache_dtype not in ("auto", "float32"):
         raise ValueError(
             "Gated DeltaProduct recurrent state supports only auto and "
@@ -1001,7 +1006,10 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             if num_replay < num_tokens:
                 rows = slice(num_replay, num_tokens)
                 self._replay_prefill(
-                    projected[rows], *self._prefill_inputs(md), out=core_out[rows]
+                    projected[rows],
+                    *self._prefill_inputs(md),
+                    out=core_out[rows],
+                    cu_seqlens_cpu=md.prefill_query_start_loc_cpu,
                 )
             return
         spec_idx, prefill_idx = md.spec_token_indx, md.non_spec_token_indx
@@ -1009,7 +1017,11 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         spec_out = self._replay_rows(projected.index_select(0, spec_idx), step)
         core_out.index_copy_(0, spec_idx, spec_out)
         prefill_rows = projected.index_select(0, prefill_idx)
-        prefill_out = self._replay_prefill(prefill_rows, *self._prefill_inputs(md))
+        prefill_out = self._replay_prefill(
+            prefill_rows,
+            *self._prefill_inputs(md),
+            cu_seqlens_cpu=md.prefill_query_start_loc_cpu,
+        )
         core_out.index_copy_(0, prefill_idx, prefill_out)
 
     @staticmethod
@@ -1246,6 +1258,8 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         has_initial_state: torch.Tensor | None,
         conv_metadata: GDNAttentionMetadata | None,
         out: torch.Tensor | None = None,
+        *,
+        cu_seqlens_cpu: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """The regular prefill on whole in_proj rows and the gated norm, into
         `out` if given.
@@ -1277,6 +1291,7 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
             conv_metadata,
             out,
             g_clamp=self.g_clamp_value,
+            cu_seqlens_cpu=cu_seqlens_cpu,
         )
         gdp_gated_rmsnorm(
             out, gate, self.norm.weight, self.norm.eps, out=out, enable_pdl=True
@@ -1296,6 +1311,8 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         conv_metadata: GDNAttentionMetadata | None,
         out: torch.Tensor | None = None,
         g_clamp: float | None = None,
+        *,
+        cu_seqlens_cpu: torch.Tensor | None = None,
     ) -> torch.Tensor:
         """Conv and chunked GDP over prefill rows; writes each request's last
         three conv inputs and its post-prompt state. With `g_clamp`, the decay
@@ -1320,6 +1337,42 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         if g_clamp is not None:
             decay = decay.clamp_min(-g_clamp)
         beta = b.reshape(num_tokens, self.num_householder, self.num_heads).sigmoid()
+        if (
+            self.use_gdp_replayssm
+            and self.cache_config is not None
+            and self.cache_config.mamba_ssm_cache_dtype == "float16"
+        ):
+            from flashinfer.gdp_prefill import chunk_gated_delta_product
+
+            from vllm.v1.attention.backends.utils import PAD_SLOT_ID
+
+            if cu_seqlens_cpu is None:
+                raise ValueError("FP16 GDP prefill requires host sequence offsets")
+            # CAKE reads zero for a new prompt but must still publish its
+            # checkpoint. Padding must neither read nor overwrite a live slot.
+            write = state_indices.masked_fill(
+                state_indices == NULL_BLOCK_ID, PAD_SLOT_ID
+            )
+            read = write.masked_fill(~has_initial_state, PAD_SLOT_ID)
+            core_out, _ = chunk_gated_delta_product(
+                q=query,
+                k=key.flatten(0, 1),
+                v=value.flatten(0, 1),
+                g=decay.exp(),
+                beta=beta.flatten(0, 1).float(),
+                num_householder=self.num_householder,
+                initial_state=page.checkpoint,
+                output_final_state=True,
+                cu_seqlens=query_start_loc,
+                use_qk_l2norm_in_kernel=False,
+                output=out,
+                backend="cake",
+                cu_seqlens_cpu=cu_seqlens_cpu,
+                state_indices=read,
+                output_state_indices=write,
+                output_state=page.checkpoint,
+            )
+            return core_out
         initial_state = page.load_checkpoint(state_indices, has_initial_state)
         core_out, last_state = gdp_prefill(
             query,

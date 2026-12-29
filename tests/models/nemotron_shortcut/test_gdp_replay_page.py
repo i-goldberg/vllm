@@ -19,6 +19,7 @@ from vllm.models.nemotron_shortcut.nvidia.gdp import (
     gdp_replay_ring_slots,
     gdp_replay_state_dtype,
     gdp_replay_state_shape,
+    gdp_state_dtype,
 )
 from vllm.models.nemotron_shortcut.nvidia.gdp_replay import (
     GdpReplayPage,
@@ -28,6 +29,14 @@ from vllm.v1.kv_cache_interface import MambaSpec
 
 # The geometry the op supports: K / Q 128, V 64, 3 householder steps, width 4.
 KEY_DIM, VALUE_DIM, HOUSEHOLDER, CONV_KERNEL = 128, 64, 3, 4
+
+
+def test_fp16_gdp_requires_replay():
+    with pytest.raises(ValueError, match="float16 requires --use-replayssm"):
+        gdp_state_dtype(torch.bfloat16, "auto", "float16")
+    assert gdp_state_dtype(torch.bfloat16, "auto")[1] == torch.float32
+    replay = gdp_replay_state_dtype(torch.bfloat16, "auto", "float16")
+    assert replay.checkpoint == torch.float16
 
 
 def _replay_shape(heads: int, tp_size: int, num_spec: int):
