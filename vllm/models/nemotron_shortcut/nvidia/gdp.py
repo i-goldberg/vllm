@@ -796,9 +796,9 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
 
         vllm_config = get_current_vllm_config()
         mamba = vllm_config.mamba_config
-        # 0 rounds the FP16 state to nearest even, without stochastic rounding.
+        # With stochastic rounding enabled, zero selects the default Philox count.
         self.philox_rounds = (
-            mamba.stochastic_rounding_philox_rounds
+            (mamba.stochastic_rounding_philox_rounds or 10)
             if mamba.enable_stochastic_rounding
             else 0
         )

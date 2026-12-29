@@ -219,7 +219,8 @@ def test_ragged_verify_runs_without_sync_and_in_a_graph(drafts):
 
 
 @pytest.mark.parametrize("width", [1, 4])
-def test_fp16_decode_replay_skips_padded_rows(width):
+@pytest.mark.parametrize("rounds", [0, 5])
+def test_fp16_decode_replay_skips_padded_rows(width, rounds):
     """A real row becomes padding at replay, for decode and MTP verification."""
     cfg = get_current_vllm_config()
     cfg.cache_config.enable_prefix_caching = True
@@ -227,13 +228,14 @@ def test_fp16_decode_replay_skips_padded_rows(width):
     cfg.mamba_config = MambaConfig(
         backend="flashinfer",
         enable_stochastic_rounding=True,
-        stochastic_rounding_philox_rounds=5,
+        stochastic_rounding_philox_rounds=rounds,
     )
     if width > 1:
         cfg.speculative_config = SpeculativeConfig(
             method="ngram", num_speculative_tokens=width - 1
         )
     mixer = _mixer(4, num_householder=3).bfloat16()
+    assert mixer.philox_rounds == (10 if rounds == 0 else rounds)
     assert mixer.get_cache_checkpoint_alignment() is None
     tokens = 2 * width
     with torch.device(mixer.A_log.device):
