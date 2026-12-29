@@ -1203,6 +1203,7 @@ class GdpReplayTrackers:
             null_block_id=NULL_BLOCK_ID,
             # The op's checkpoint rounding, with a seed fresh every step.
             rand_seed=self.seed(0),
+            stochastic_rounding=GDP_REPLAY_ROUNDING,
         )
 
         def launch() -> None:
