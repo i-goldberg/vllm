@@ -44,6 +44,11 @@ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.worker.mamba_utils import PrefixCachePublish, _memcpy_u64_tiled
+from vllm.v1.worker.replayssm_utils import (
+    advance_replay_cursor,
+    compact_replay_rows,
+    mamba_state_copy_boundary,
+)
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -314,9 +319,8 @@ def _commit_rows(
     hist = tl.load(hist_ptr + slot, mask=committed, other=0)
     bank = tl.load(bank_ptr + slot, mask=committed, other=0)
     flush = hist >= FLUSH_MIN
-    base = tl.where(flush, (base + hist) % modulus, base)
+    base, hist = advance_replay_cursor(base, hist, accepted, flush, modulus)
     bank = tl.where(flush, bank ^ 1, bank)
-    hist = tl.where(flush, 0, hist) + accepted
     tl.store(base_ptr + slot, base, mask=committed)
     tl.store(bank_ptr + slot, bank, mask=committed)
     tl.store(hist_ptr + slot, hist, mask=committed)
@@ -416,30 +420,27 @@ def _commit_publish_kernel(
         computed = tl.load(computed_ptr + request, mask=committed, other=0)
         # The last block boundary at or before the new token count, and
         # whether this step's kept tokens reached it.
-        boundary = computed // block_size * block_size
-        crossed = committed & (boundary > computed - accepted)
+        reached, bias, dst_col = mamba_state_copy_boundary(
+            computed - accepted + 1, computed, block_size
+        )
+        crossed = committed & reached
         row_start = batch_row.to(tl.int64) * table_stride
-        dst_col = boundary // block_size - 1
         live_col = tl.load(live_cols_ptr + request, mask=crossed, other=0)
         dst = tl.load(
             first_table + row_start + dst_col, mask=crossed, other=NULL_BLOCK_ID
         )
         # The history entries up to the boundary; all of them when the
         # boundary block is the live one (an in-place publish).
-        prefix = hist - (computed - boundary)
+        prefix = hist - accepted + 1 + bias
         publish = (
             crossed
             & (dst != NULL_BLOCK_ID)
             & ((live_col != dst_col) | (prefix == hist))
         )
-        flags = publish.to(tl.int32)
-        tl.store(
-            active_ptr + published + tl.cumsum(flags, 0) - flags, rows, mask=publish
-        )
+        count = compact_replay_rows(active_ptr + published, rows, publish)
         tl.store(ring_start_ptr + rows, base, mask=publish)
         tl.store(prefix_ptr + rows, prefix, mask=publish)
         tl.store(ring_bank_ptr + rows, bank, mask=publish)
-        count = tl.sum(flags, 0)
         if count > 0:
             for layer in range(num_layers):
                 group = tl.load(layer_groups_ptr + layer)
