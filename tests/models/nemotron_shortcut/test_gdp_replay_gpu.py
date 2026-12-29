@@ -15,6 +15,7 @@ import pytest
 import torch
 
 from vllm.config import CacheConfig, get_current_vllm_config
+from vllm.config.mamba import MambaConfig
 from vllm.forward_context import set_forward_context
 from vllm.models.nemotron_shortcut.nvidia.gdp import (
     NemotronShortcutGDPMixer,
@@ -53,7 +54,11 @@ def forward_context(dist_init):
 
 
 def _mixer(
-    replay: bool, prefix: str, heads: int = HEADS, g_clamp: float | None = None
+    replay: bool,
+    prefix: str,
+    heads: int = HEADS,
+    g_clamp: float | None = None,
+    ssm_dtype="auto",
 ) -> NemotronShortcutGDPMixer:
     config = make_config(
         hidden_size=64,
@@ -69,7 +74,11 @@ def _mixer(
     )
     with set_default_torch_dtype(torch.bfloat16), torch.device("cuda"):
         mixer = NemotronShortcutGDPMixer(
-            config, cache_config=CacheConfig(use_replayssm=replay), prefix=prefix
+            config,
+            cache_config=CacheConfig(
+                use_replayssm=replay, mamba_ssm_cache_dtype=ssm_dtype
+            ),
+            prefix=prefix,
         )
     mixer.num_spec = NUM_SPEC
     mixer.replay_capture_sizes = []
@@ -233,10 +242,15 @@ def _reference(
 
 
 def _replay_mixer(
-    heads: int, prefix: str, weights, batch: int, g_clamp: float | None = None
+    heads: int,
+    prefix: str,
+    weights,
+    batch: int,
+    g_clamp: float | None = None,
+    ssm_dtype="auto",
 ) -> NemotronShortcutGDPMixer:
     name = f"model.layers.0.{prefix}"
-    mixer = _mixer(True, name, heads, g_clamp)
+    mixer = _mixer(True, name, heads, g_clamp, ssm_dtype)
     _load(mixer, weights)
     mixer.kv_cache = tuple(_page(1 + batch, heads))
     trackers = mixer.gdp_replay_trackers
@@ -289,9 +303,9 @@ def test_replay_continues_a_real_prefill(forward_context, g_clamp, ssm_dtype):
     tag = "clamp" if g_clamp else "plain"
     windows = _reference(f"handoff_{tag}", HEADS, weights, prompts, steps, g_clamp)
 
-    replay = _replay_mixer(HEADS, f"gdp_handoff_{tag}", weights, batch, g_clamp)
-    assert replay.cache_config is not None
-    replay.cache_config.mamba_ssm_cache_dtype = ssm_dtype
+    replay = _replay_mixer(
+        HEADS, f"gdp_handoff_{tag}", weights, batch, g_clamp, ssm_dtype
+    )
     replay._replay_prefill(
         torch.cat(prompts).clone(),
         _loc(PROMPT_LENS),
@@ -313,6 +327,36 @@ def test_replay_continues_a_real_prefill(forward_context, g_clamp, ssm_dtype):
         unclamped = _reference("handoff_unclamped", HEADS, weights, prompts, steps)
         with pytest.raises(AssertionError):
             _assert_windows_match(outs, unclamped)
+
+
+@pytest.mark.parametrize("enabled,rounds", [(False, 0), (True, 0), (True, 5)])
+def test_fp16_prefill_rounding(forward_context, enabled, rounds):
+    """Repeated fresh prompts vary only when CAKE gets a new rounding seed."""
+    cfg = get_current_vllm_config()
+    cfg.mamba_config = MambaConfig(
+        backend="flashinfer",
+        enable_stochastic_rounding=enabled,
+        stochastic_rounding_philox_rounds=rounds,
+    )
+    mixer = _replay_mixer(
+        HEADS, "rounding", _shared_weights(HEADS), 1, ssm_dtype="float16"
+    )
+    prompt = torch.randn(37, _width(HEADS), device="cuda", dtype=torch.bfloat16)
+
+    def checkpoint():
+        mixer._replay_prefill(
+            prompt.clone(),
+            _loc([37]),
+            torch.ones(1, device="cuda", dtype=torch.int32),
+            torch.zeros(1, device="cuda", dtype=torch.bool),
+            None,
+            cu_seqlens_cpu=torch.tensor([0, 37], dtype=torch.int32, device="cpu"),
+        )
+        return mixer.kv_cache[1][1].clone()
+
+    first, second = checkpoint(), checkpoint()
+    assert first.isfinite().all() and second.isfinite().all()
+    assert torch.equal(first, second) == (not enabled)
 
 
 def _ragged_dst(loc: torch.Tensor, tokens: int) -> list[int]:
@@ -486,9 +530,9 @@ def test_a_mixed_step_in_place_matches_the_gathered_one(forward_context, ssm_dty
     ]
     runs = []
     for in_place in (True, False):
-        mixer = _replay_mixer(HEADS, f"mixed_{in_place}", weights, BATCH + 1)
-        assert mixer.cache_config is not None
-        mixer.cache_config.mamba_ssm_cache_dtype = ssm_dtype
+        mixer = _replay_mixer(
+            HEADS, f"mixed_{in_place}", weights, BATCH + 1, ssm_dtype=ssm_dtype
+        )
         # 8 requests' rows: the op pads the 4 spec requests with 4 more.
         mixer.replay_capture_sizes = [8 * TOKENS]
         blocks = 1 + torch.arange(BATCH, device="cuda")

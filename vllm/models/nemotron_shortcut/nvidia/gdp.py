@@ -758,6 +758,20 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
         )
         self._replay_batch_cache: dict[int, list[int]] = {}
         self.vllm_config = vllm_config
+        self.prefill_philox_rounds = 0
+        if (
+            self.use_gdp_replayssm
+            and cache_config is not None
+            and cache_config.mamba_ssm_cache_dtype == "float16"
+            and vllm_config.mamba_config.enable_stochastic_rounding
+        ):
+            self.prefill_philox_rounds = (
+                vllm_config.mamba_config.stochastic_rounding_philox_rounds or 10
+            )
+            if not 5 <= self.prefill_philox_rounds <= 16:
+                raise ValueError(
+                    "FP16 GDP requires --mamba-cache-philox-rounds 0 or 5 to 16"
+                )
         # The MTP verify's kernel: the CUDA recurrence where it serves this
         # layer's shapes (gdp_recur.supported), else FlashInfer's. The verify
         # stores a state per window token.
@@ -1354,6 +1368,9 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 state_indices == NULL_BLOCK_ID, PAD_SLOT_ID
             )
             read = write.masked_fill(~has_initial_state, PAD_SLOT_ID)
+            seed = None
+            if self.prefill_philox_rounds:
+                seed = torch.empty(1, dtype=torch.int64, device=query.device).random_()
             core_out, _ = chunk_gated_delta_product(
                 q=query,
                 k=key.flatten(0, 1),
@@ -1371,6 +1388,8 @@ class NemotronShortcutGDPMixer(nn.Module, MambaBase):
                 state_indices=read,
                 output_state_indices=write,
                 output_state=page.checkpoint,
+                rand_seed=seed,
+                philox_rounds=self.prefill_philox_rounds or 10,
             )
             return core_out
         initial_state = page.load_checkpoint(state_indices, has_initial_state)

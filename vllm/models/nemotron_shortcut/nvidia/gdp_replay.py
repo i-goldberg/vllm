@@ -1292,7 +1292,8 @@ def validate_gdp_replay(vllm_config: VllmConfig) -> None:
     ):
         logger.warning_once(
             "GDP replay rounds its FP16 or BF16 checkpoint with a shared seed "
-            "per step; --enable-mamba-cache-stochastic-rounding and "
-            "--mamba-cache-philox-rounds do not apply to it.",
+            "per layer per decode step. --enable-mamba-cache-stochastic-rounding "
+            "and --mamba-cache-philox-rounds only affect CAKE prefill with "
+            "--mamba-ssm-cache-dtype float16.",
             scope="global",
         )
