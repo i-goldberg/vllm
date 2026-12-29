@@ -391,9 +391,9 @@ def _commit_publish_kernel(
     dst_ptr = src_ptr + num_layers * capacity
     ring_start_ptr = dst_ptr + num_layers * capacity
     prefix_ptr = ring_start_ptr + capacity
-    active_ptr = prefix_ptr + capacity
-    ring_bank_ptr = active_ptr + capacity
-    num_active_ptr = ring_bank_ptr + capacity
+    ring_bank_ptr = prefix_ptr + capacity
+    active_ptr = ring_bank_ptr + capacity
+    num_active_ptr = active_ptr + capacity
     base_ptr, hist_ptr = trackers_ptr, trackers_ptr + capacity
     bank_ptr, prev_ptr = trackers_ptr + 2 * capacity, trackers_ptr + 3 * capacity
     step_batch = tl.load(step_batch_ptr)
@@ -1113,7 +1113,7 @@ class GdpReplayTrackers:
         if self._publish_selection is None:
             capacity, layers = self.base.numel(), len(self.layers)
             plan, storage = allocate_replay_plan(
-                layers, capacity, self.base.device, extra_words=capacity + 1
+                layers, capacity, self.base.device, banked=True
             )
             self._publish_selection = storage
             self._publish_buffers = {
@@ -1122,7 +1122,7 @@ class GdpReplayTrackers:
                 "ring_start": plan.ring_start,
                 "prefix": plan.replay_prefix_len,
                 "active": plan.active_request_indices,
-                "ring_bank": storage[-capacity - 1 : -1],
+                "ring_bank": storage[-2 * capacity - 1 : -capacity - 1],
                 "num_active": storage[-1:],
             }
         return self._publish_buffers

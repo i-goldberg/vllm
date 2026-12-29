@@ -411,18 +411,20 @@ def _compact_replayssm_requests_kernel(
 
 
 def allocate_replay_plan(
-    layers: int, capacity: int, device: torch.device, extra_words: int = 0
+    layers: int, capacity: int, device: torch.device, *, banked: bool = False
 ) -> tuple[ReplaySSMPlan, torch.Tensor]:
     """Keep all plan fields and optional mixer data in one graph-stable buffer."""
     slots = layers * capacity
+    bank_rows = capacity if banked else 0
+    count = int(banked)
     storage = torch.full(
-        (2 * slots + 3 * capacity + extra_words,),
+        (2 * slots + 3 * capacity + bank_rows + count,),
         NULL_BLOCK_ID,
         dtype=torch.int32,
         device=device,
     )
-    src, dst, start, prefix, active, _ = storage.split(
-        [slots, slots, capacity, capacity, capacity, extra_words]
+    src, dst, start, prefix, _, active, _ = storage.split(
+        [slots, slots, capacity, capacity, bank_rows, capacity, count]
     )
     prefix.fill_(-1)
     active.fill_(-1)
