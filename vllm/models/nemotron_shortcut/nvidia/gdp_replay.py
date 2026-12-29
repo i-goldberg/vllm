@@ -46,6 +46,7 @@ from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.worker.mamba_utils import PrefixCachePublish, _memcpy_u64_tiled
 from vllm.v1.worker.replayssm_utils import (
     advance_replay_cursor,
+    allocate_replay_plan,
     compact_replay_rows,
     mamba_state_copy_boundary,
 )
@@ -70,10 +71,6 @@ _COMMIT_BLOCK = 128
 # `gdp_conv_replay_materialize`'s selection, in order in one int32 buffer:
 # src and dst block ids [layers, blocks], then ring start, prefix length, ring
 # bank and the rows to publish [blocks], then their count [1].
-_PUBLISH_BUFFERS = (
-    "src", "dst", "ring_start", "prefix", "ring_bank", "active", "num_active"
-)  # fmt: skip
-
 # Programs per replay state in the migration's copy, each a slice of the
 # state's bytes, so even one moving request spreads over the GPU; and the
 # 8-byte words each program copies per iteration.
@@ -386,7 +383,7 @@ def _commit_publish_kernel(
     then read zero (a canonical state). One program, so the rows to publish
     are listed in plan order, with their count; a row's request and block
     table are its batch row's. The selection
-    (`_PUBLISH_BUFFERS`) is one buffer; its src / dst are [num_layers,
+    (`ReplaySSMPlan` plus bank and count) is one buffer; its src / dst are [num_layers,
     capacity]: each layer takes its block ids from its group's block table
     (tables_ptr holds each group's address, layer_groups_ptr each layer's
     group); the cursors live in the first table, the first layer's group."""
@@ -394,9 +391,9 @@ def _commit_publish_kernel(
     dst_ptr = src_ptr + num_layers * capacity
     ring_start_ptr = dst_ptr + num_layers * capacity
     prefix_ptr = ring_start_ptr + capacity
-    ring_bank_ptr = prefix_ptr + capacity
-    active_ptr = ring_bank_ptr + capacity
-    num_active_ptr = active_ptr + capacity
+    active_ptr = prefix_ptr + capacity
+    ring_bank_ptr = active_ptr + capacity
+    num_active_ptr = ring_bank_ptr + capacity
     base_ptr, hist_ptr = trackers_ptr, trackers_ptr + capacity
     bank_ptr, prev_ptr = trackers_ptr + 2 * capacity, trackers_ptr + 3 * capacity
     step_batch = tl.load(step_batch_ptr)
@@ -671,8 +668,7 @@ class GdpReplayTrackers:
         self._layer_groups_device: torch.Tensor | None = None
         self._materialize_tables: tuple[torch.Tensor, ...] | None = None
         self._publish_selection: torch.Tensor | None = None
-        """`gdp_conv_replay_materialize`'s selection (`_PUBLISH_BUFFERS`), at
-        a fixed address."""
+        """Fixed-address replay plan with GDP ring bank and active count."""
         self._publish_buffers: dict[str, torch.Tensor] = {}
         """Views of `_publish_selection`, by name."""
         self._publish_fixed: tuple[Any, tuple] | None = None
@@ -1116,17 +1112,18 @@ class GdpReplayTrackers:
         has blocks."""
         if self._publish_selection is None:
             capacity, layers = self.base.numel(), len(self.layers)
-            self._publish_selection = torch.full(
-                (2 * layers * capacity + 4 * capacity + 1,),
-                NULL_BLOCK_ID,
-                dtype=torch.int32,
-                device=self.base.device,
+            plan, storage = allocate_replay_plan(
+                layers, capacity, self.base.device, extra_words=capacity + 1
             )
-            sizes = [layers * capacity] * 2 + [capacity] * 4 + [1]
-            views = self._publish_selection.split(sizes)
+            self._publish_selection = storage
             self._publish_buffers = {
-                name: view.view(layers, capacity) if name in ("src", "dst") else view
-                for name, view in zip(_PUBLISH_BUFFERS, views, strict=True)
+                "src": plan.src_slots,
+                "dst": plan.dst_slots,
+                "ring_start": plan.ring_start,
+                "prefix": plan.replay_prefix_len,
+                "active": plan.active_request_indices,
+                "ring_bank": storage[-capacity - 1 : -1],
+                "num_active": storage[-1:],
             }
         return self._publish_buffers
 

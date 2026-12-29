@@ -410,6 +410,27 @@ def _compact_replayssm_requests_kernel(
     )
 
 
+def allocate_replay_plan(
+    layers: int, capacity: int, device: torch.device, extra_words: int = 0
+) -> tuple[ReplaySSMPlan, torch.Tensor]:
+    """Keep all plan fields and optional mixer data in one graph-stable buffer."""
+    slots = layers * capacity
+    storage = torch.full(
+        (2 * slots + 3 * capacity + extra_words,),
+        NULL_BLOCK_ID,
+        dtype=torch.int32,
+        device=device,
+    )
+    src, dst, start, prefix, active, _ = storage.split(
+        [slots, slots, capacity, capacity, capacity, extra_words]
+    )
+    prefix.fill_(-1)
+    active.fill_(-1)
+    return ReplaySSMPlan(
+        src.view(layers, capacity), dst.view(layers, capacity), start, prefix, active
+    ), storage
+
+
 @dataclass(slots=True)
 class ReplaySSMModelContext:
     """Shared replay plans with independent physical slots for each cache group."""
@@ -463,24 +484,8 @@ class ReplaySSMModelContext:
 
         device = first.kv_cache[1].device
         block_tables = [table for _, _, table in grouped]
-        src_slots = torch.full(
-            (len(mixers), max_num_reqs),
-            NULL_BLOCK_ID,
-            dtype=torch.int32,
-            device=device,
-        )
-        dst_slots = torch.full_like(src_slots, NULL_BLOCK_ID)
-        plan = ReplaySSMPlan(
-            src_slots,
-            dst_slots,
-            ring_start=torch.zeros(max_num_reqs, dtype=torch.int32, device=device),
-            replay_prefix_len=torch.full(
-                (max_num_reqs,), -1, dtype=torch.int32, device=device
-            ),
-            active_request_indices=torch.full(
-                (max_num_reqs,), -1, dtype=torch.int32, device=device
-            ),
-        )
+        plan, _ = allocate_replay_plan(len(mixers), max_num_reqs, device)
+        src_slots, dst_slots = plan.src_slots, plan.dst_slots
         # Equal specs mean one layer type, which checks its layers' page layout
         # and supplies the launch.
         materialize = first.make_replayssm_materializer(mixers, plan)
