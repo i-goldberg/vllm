@@ -66,6 +66,22 @@ def _store_trackers(
 
 
 @triton.jit
+def advance_replay_cursor(start, history, accepted, flush, modulus):
+    """Each mixer decides when to flush and owns its physical tracker layout."""
+    start = tl.where(flush, (start + history) % modulus, start)
+    history = tl.where(flush, 0, history) + accepted
+    return start, history
+
+
+@triton.jit
+def compact_replay_rows(destination, rows, active):
+    """Append one tile of publishing rows in request order."""
+    flags = active.to(tl.int32)
+    tl.store(destination + (tl.cumsum(flags, 0) - 1), rows, mask=active)
+    return tl.sum(flags, 0)
+
+
+@triton.jit
 def mamba_state_copy_boundary(
     num_tokens_running_state,
     new_num_computed,
@@ -295,12 +311,9 @@ def _postprocess_replayssm_kernel(
         old_start = tl.load(live_row)
         old_committed = tl.load(live_row + 1)
         checkpointed = old_committed + query_len > LOGICAL_WINDOW
-        next_start = tl.where(
-            checkpointed,
-            (old_start + old_committed) % RING_BUFFER_LEN,
-            old_start,
+        next_start, next_committed = advance_replay_cursor(
+            old_start, old_committed, accepted, checkpointed, RING_BUFFER_LEN
         )
-        next_committed = tl.where(checkpointed, accepted, old_committed + accepted)
         _store_trackers(
             tracker_ptrs,
             tracker_slot_strides,
@@ -349,13 +362,8 @@ def _compact_replayssm_requests_kernel(
     active = (offsets < num_reqs) & (
         tl.load(plan_flush_count + offsets, mask=in_capacity, other=-1) >= 0
     )
-    active_i32 = active.to(tl.int32)
-    output_offsets = tl.cumsum(active_i32, axis=0) - 1
-    num_active = tl.sum(active_i32, axis=0)
-    tl.store(
-        active_request_indices + output_offsets,
-        offsets,
-        mask=in_capacity & active,
+    num_active = compact_replay_rows(
+        active_request_indices, offsets, in_capacity & active
     )
     tl.store(
         active_request_indices + offsets,
