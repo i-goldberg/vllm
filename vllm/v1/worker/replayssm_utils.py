@@ -66,6 +66,22 @@ def _store_trackers(
 
 
 @triton.jit
+def advance_replay_cursor(start, history, accepted, flush, modulus):
+    """Each mixer decides when to flush and owns its physical tracker layout."""
+    start = tl.where(flush, (start + history) % modulus, start)
+    history = tl.where(flush, 0, history) + accepted
+    return start, history
+
+
+@triton.jit
+def compact_replay_rows(destination, rows, active):
+    """Append one tile of publishing rows in request order."""
+    flags = active.to(tl.int32)
+    tl.store(destination + (tl.cumsum(flags, 0) - 1), rows, mask=active)
+    return tl.sum(flags, 0)
+
+
+@triton.jit
 def mamba_state_copy_boundary(
     num_tokens_running_state,
     new_num_computed,
@@ -295,12 +311,9 @@ def _postprocess_replayssm_kernel(
         old_start = tl.load(live_row)
         old_committed = tl.load(live_row + 1)
         checkpointed = old_committed + query_len > LOGICAL_WINDOW
-        next_start = tl.where(
-            checkpointed,
-            (old_start + old_committed) % RING_BUFFER_LEN,
-            old_start,
+        next_start, next_committed = advance_replay_cursor(
+            old_start, old_committed, accepted, checkpointed, RING_BUFFER_LEN
         )
-        next_committed = tl.where(checkpointed, accepted, old_committed + accepted)
         _store_trackers(
             tracker_ptrs,
             tracker_slot_strides,
@@ -349,19 +362,37 @@ def _compact_replayssm_requests_kernel(
     active = (offsets < num_reqs) & (
         tl.load(plan_flush_count + offsets, mask=in_capacity, other=-1) >= 0
     )
-    active_i32 = active.to(tl.int32)
-    output_offsets = tl.cumsum(active_i32, axis=0) - 1
-    num_active = tl.sum(active_i32, axis=0)
-    tl.store(
-        active_request_indices + output_offsets,
-        offsets,
-        mask=in_capacity & active,
+    num_active = compact_replay_rows(
+        active_request_indices, offsets, in_capacity & active
     )
     tl.store(
         active_request_indices + offsets,
         -1,
         mask=in_capacity & (offsets >= num_active),
     )
+
+
+def allocate_replay_plan(
+    layers: int, capacity: int, device: torch.device, *, banked: bool = False
+) -> tuple[ReplaySSMPlan, torch.Tensor]:
+    """Keep all plan fields and optional mixer data in one graph-stable buffer."""
+    slots = layers * capacity
+    bank_rows = capacity if banked else 0
+    count = int(banked)
+    storage = torch.full(
+        (2 * slots + 3 * capacity + bank_rows + count,),
+        NULL_BLOCK_ID,
+        dtype=torch.int32,
+        device=device,
+    )
+    src, dst, start, prefix, _, active, _ = storage.split(
+        [slots, slots, capacity, capacity, bank_rows, capacity, count]
+    )
+    prefix.fill_(-1)
+    active.fill_(-1)
+    return ReplaySSMPlan(
+        src.view(layers, capacity), dst.view(layers, capacity), start, prefix, active
+    ), storage
 
 
 @dataclass(slots=True)
@@ -417,24 +448,8 @@ class ReplaySSMModelContext:
 
         device = first.kv_cache[1].device
         block_tables = [table for _, _, table in grouped]
-        src_slots = torch.full(
-            (len(mixers), max_num_reqs),
-            NULL_BLOCK_ID,
-            dtype=torch.int32,
-            device=device,
-        )
-        dst_slots = torch.full_like(src_slots, NULL_BLOCK_ID)
-        plan = ReplaySSMPlan(
-            src_slots,
-            dst_slots,
-            ring_start=torch.zeros(max_num_reqs, dtype=torch.int32, device=device),
-            replay_prefix_len=torch.full(
-                (max_num_reqs,), -1, dtype=torch.int32, device=device
-            ),
-            active_request_indices=torch.full(
-                (max_num_reqs,), -1, dtype=torch.int32, device=device
-            ),
-        )
+        plan, _ = allocate_replay_plan(len(mixers), max_num_reqs, device)
+        src_slots, dst_slots = plan.src_slots, plan.dst_slots
         # Equal specs mean one layer type, which checks its layers' page layout
         # and supplies the launch.
         materialize = first.make_replayssm_materializer(mixers, plan)

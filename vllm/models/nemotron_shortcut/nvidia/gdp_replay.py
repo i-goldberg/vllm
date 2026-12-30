@@ -45,6 +45,12 @@ from vllm.utils.gpu_sync_debug import gpu_sync_allowed
 from vllm.utils.torch_utils import async_tensor_h2d
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
 from vllm.v1.worker.mamba_utils import PrefixCachePublish, _memcpy_u64_tiled
+from vllm.v1.worker.replayssm_utils import (
+    advance_replay_cursor,
+    allocate_replay_plan,
+    compact_replay_rows,
+    mamba_state_copy_boundary,
+)
 
 if TYPE_CHECKING:
     from vllm.v1.kv_cache_interface import KVCacheConfig
@@ -68,10 +74,6 @@ _COMMIT_BLOCK = 128
 # `gdp_conv_replay_materialize`'s selection, in order in one int32 buffer:
 # src and dst block ids [layers, blocks], then ring start, prefix length, ring
 # bank and the rows to publish [blocks], then their count [1].
-_PUBLISH_BUFFERS = (
-    "src", "dst", "ring_start", "prefix", "ring_bank", "active", "num_active"
-)  # fmt: skip
-
 # Programs per replay state in the migration's copy, each a slice of the
 # state's bytes, so even one moving request spreads over the GPU; and the
 # 8-byte words each program copies per iteration.
@@ -425,9 +427,8 @@ def _commit_rows(
     hist = tl.load(hist_ptr + slot, mask=committed, other=0)
     bank = tl.load(bank_ptr + slot, mask=committed, other=0)
     flush = hist >= FLUSH_MIN
-    base = tl.where(flush, (base + hist) % modulus, base)
+    base, hist = advance_replay_cursor(base, hist, accepted, flush, modulus)
     bank = tl.where(flush, bank ^ 1, bank)
-    hist = tl.where(flush, 0, hist) + accepted
     tl.store(base_ptr + slot, base, mask=committed)
     tl.store(bank_ptr + slot, bank, mask=committed)
     tl.store(hist_ptr + slot, hist, mask=committed)
@@ -493,7 +494,7 @@ def _commit_publish_kernel(
     then read zero (a canonical state). One program, so the rows to publish
     are listed in plan order, with their count; a row's request and block
     table are its batch row's. The selection
-    (`_PUBLISH_BUFFERS`) is one buffer; its src / dst are [num_layers,
+    (`ReplaySSMPlan` plus bank and count) is one buffer; its src / dst are [num_layers,
     capacity]: each layer takes its block ids from its group's block table
     (tables_ptr holds each group's address, layer_groups_ptr each layer's
     group); the cursors live in the first table, the first layer's group."""
@@ -527,30 +528,27 @@ def _commit_publish_kernel(
         computed = tl.load(computed_ptr + request, mask=committed, other=0)
         # The last block boundary at or before the new token count, and
         # whether this step's kept tokens reached it.
-        boundary = computed // block_size * block_size
-        crossed = committed & (boundary > computed - accepted)
+        reached, bias, dst_col = mamba_state_copy_boundary(
+            computed - accepted + 1, computed, block_size
+        )
+        crossed = committed & reached
         row_start = batch_row.to(tl.int64) * table_stride
-        dst_col = boundary // block_size - 1
         live_col = tl.load(live_cols_ptr + request, mask=crossed, other=0)
         dst = tl.load(
             first_table + row_start + dst_col, mask=crossed, other=NULL_BLOCK_ID
         )
         # The history entries up to the boundary; all of them when the
         # boundary block is the live one (an in-place publish).
-        prefix = hist - (computed - boundary)
+        prefix = hist - accepted + 1 + bias
         publish = (
             crossed
             & (dst != NULL_BLOCK_ID)
             & ((live_col != dst_col) | (prefix == hist))
         )
-        flags = publish.to(tl.int32)
-        tl.store(
-            active_ptr + published + tl.cumsum(flags, 0) - flags, rows, mask=publish
-        )
+        count = compact_replay_rows(active_ptr + published, rows, publish)
         tl.store(ring_start_ptr + rows, base, mask=publish)
         tl.store(prefix_ptr + rows, prefix, mask=publish)
         tl.store(ring_bank_ptr + rows, bank, mask=publish)
-        count = tl.sum(flags, 0)
         if count > 0:
             for layer in range(num_layers):
                 group = tl.load(layer_groups_ptr + layer)
@@ -781,8 +779,7 @@ class GdpReplayTrackers:
         self._layer_groups_device: torch.Tensor | None = None
         self._materialize_tables: tuple[torch.Tensor, ...] | None = None
         self._publish_selection: torch.Tensor | None = None
-        """`gdp_conv_replay_materialize`'s selection (`_PUBLISH_BUFFERS`), at
-        a fixed address."""
+        """Fixed-address replay plan with GDP ring bank and active count."""
         self._publish_buffers: dict[str, torch.Tensor] = {}
         """Views of `_publish_selection`, by name."""
         self._publish_fixed: tuple[Any, tuple] | None = None
@@ -1239,17 +1236,18 @@ class GdpReplayTrackers:
         has blocks."""
         if self._publish_selection is None:
             capacity, layers = self.base.numel(), len(self.layers)
-            self._publish_selection = torch.full(
-                (2 * layers * capacity + 4 * capacity + 1,),
-                NULL_BLOCK_ID,
-                dtype=torch.int32,
-                device=self.base.device,
+            plan, storage = allocate_replay_plan(
+                layers, capacity, self.base.device, banked=True
             )
-            sizes = [layers * capacity] * 2 + [capacity] * 4 + [1]
-            views = self._publish_selection.split(sizes)
+            self._publish_selection = storage
             self._publish_buffers = {
-                name: view.view(layers, capacity) if name in ("src", "dst") else view
-                for name, view in zip(_PUBLISH_BUFFERS, views, strict=True)
+                "src": plan.src_slots,
+                "dst": plan.dst_slots,
+                "ring_start": plan.ring_start,
+                "prefix": plan.replay_prefix_len,
+                "active": plan.active_request_indices,
+                "ring_bank": storage[-2 * capacity - 1 : -capacity - 1],
+                "num_active": storage[-1:],
             }
         return self._publish_buffers
 
